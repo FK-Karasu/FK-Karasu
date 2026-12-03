@@ -530,6 +530,10 @@ async function loadTeams() {
     const data = await apiJson('/api/tournament-team-catalog');
     catalogState.teams = data.teams || [];
     renderTeams();
+    if (!catalogState.transfersLoaded) {
+        catalogState.transfersLoaded = true;
+        loadTransfers().catch(() => {});
+    }
 }
 
 async function loadStadiums() {
@@ -1059,9 +1063,96 @@ async function saveMember(event) {
 
 async function deleteMember(id) {
     const member = activeTeamMember(id);
-    if (!member || !window.confirm(`Удалить участника «${member.full_name}»?`)) return;
+    if (!member || !window.confirm(`Убрать «${member.full_name}» из команды?\n\n`
+        + 'Игрок перейдёт в «Трансферы». Его голы, пасы и карточки останутся за этой командой, '
+        + 'а потом его можно вернуть в любой клуб.')) return;
     await apiJson(`/api/tournament-team-members/${id}`, { method: 'DELETE' });
     await getActiveTeam();
+    loadTransfers().catch(() => {});
+}
+
+/* --- Трансферы: игроки, ушедшие из клубов --- */
+
+async function loadTransfers() {
+    const data = await apiJson('/api/tournament-transfers');
+    catalogState.transfers = data.members || [];
+    const badge = byId('transfersCount');
+    if (badge) {
+        badge.textContent = catalogState.transfers.length;
+        badge.hidden = !catalogState.transfers.length;
+    }
+    if (!byId('transfersModal').hidden) renderTransfers();
+}
+
+function renderTransfers() {
+    const query = (byId('transfersSearch').value || '').trim().toLowerCase();
+    const rows = (catalogState.transfers || []).filter((m) => !query
+        || `${m.full_name} ${m.previous_team_name || ''}`.toLowerCase().includes(query));
+    const teams = [...catalogState.teams].sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+    const options = teams.map((team) => `<option value="${team.id}">${escapeHtml(team.name)}</option>`).join('');
+    byId('transfersTableBody').innerHTML = rows.length ? rows.map((m) => `
+        <tr data-transfer="${m.id}">
+            <td data-label="Игрок">
+                <div class="team-member-person">
+                    <span class="team-member-avatar">${m.photo_url
+                        ? `<img src="${escapeHtml(m.photo_url)}" alt="">` : escapeHtml(initials(m.full_name))}</span>
+                    <div>
+                        <strong>${escapeHtml(m.full_name)}</strong>
+                        <small>${escapeHtml([formatBirthDate(m.birth_date), m.position].filter((v) => v && v !== '—').join(' · ') || '—')}</small>
+                    </div>
+                </div>
+            </td>
+            <td data-label="Был в клубе">${m.previous_team_name ? `<span class="transfers-team">${m.previous_team_logo_url
+                ? `<img src="${escapeHtml(m.previous_team_logo_url)}" alt="">` : ''}${escapeHtml(m.previous_team_name)}</span>` : '—'}</td>
+            <td data-label="Ушёл">${m.left_team_at ? escapeHtml(formatDate(m.left_team_at.slice(0, 10))) : '—'}</td>
+            <td data-label="Матчи · голы · пасы"><span class="transfers-stats"><b>${m.matches}</b> · <b>${m.goals}</b> · <b>${m.assists}</b></span></td>
+            <td data-label="Вернуть в клуб">
+                <div class="transfers-restore">
+                    <select aria-label="Клуб для ${escapeHtml(m.full_name)}">
+                        <option value="">Выберите клуб…</option>${options}
+                    </select>
+                    <button class="btn-primary" type="button" data-restore-member="${m.id}">Вернуть</button>
+                </div>
+            </td>
+            <td class="team-member-actions">
+                ${m.has_history ? '' : `<button class="icon-button danger" type="button" data-purge-member="${m.id}"
+                    aria-label="Удалить навсегда" title="Удалить навсегда (у игрока нет матчей)"><i data-lucide="trash-2"></i></button>`}
+            </td>
+        </tr>`).join('')
+        : `<tr><td colspan="6"><div class="team-members-empty">
+            <i data-lucide="repeat-2"></i>
+            <strong>${catalogState.transfers?.length ? 'Никого не нашли' : 'В трансферах пока никого'}</strong>
+            <span>Когда игрока уберут из команды, он появится здесь.</span>
+        </div></td></tr>`;
+    refreshIcons();
+}
+
+async function openTransfers() {
+    byId('transfersSearch').value = '';
+    await loadTransfers();
+    renderTransfers();
+    openModal('transfersModal');
+}
+
+async function restoreMember(id, select) {
+    if (!select.value) {
+        select.focus();
+        throw new Error('Выберите клуб, в который вернуть игрока');
+    }
+    const data = await apiJson(`/api/tournament-team-members/${id}/restore`, {
+        method: 'POST', body: JSON.stringify({ team_id: Number(select.value) }),
+    });
+    await Promise.all([loadTransfers(), loadTeams()]);
+    renderTransfers();
+    window.alert(`Игрок вернулся в клуб «${data.team_name}».`);
+}
+
+async function purgeMember(id) {
+    const member = (catalogState.transfers || []).find((m) => Number(m.id) === Number(id));
+    if (!member || !window.confirm(`Удалить «${member.full_name}» навсегда? Это нельзя отменить.`)) return;
+    await apiJson(`/api/tournament-team-members/${id}`, { method: 'DELETE' });
+    await loadTransfers();
+    renderTransfers();
 }
 
 function setStadiumCoordinates(latitude, longitude) {
@@ -2841,6 +2932,15 @@ function leaderImageUrl(kind, limit) {
         + `?age_group=${encodeURIComponent(catalogState.playersAge)}&kind=${kind}&limit=${limit}&download=1`;
 }
 
+async function saveLeadersCaption(value) {
+    await apiJson(`/api/tournaments/${catalogState.entriesTournamentId}/leaders-caption`, {
+        method: 'PUT', body: JSON.stringify({ age_group: catalogState.playersAge, caption: value }),
+    });
+    catalogState.leadersCaption = value;
+    const saved = byId('leadersCaptionSaved');
+    if (saved) saved.hidden = false;
+}
+
 function renderLeaders() {
     const host = byId('leadersBoard');
     const leaders = catalogState.leaders;
@@ -2862,6 +2962,13 @@ function renderLeaders() {
                     ${[5, 10].map((value) => `<button type="button" data-leaders-limit="${value}"
                         class="${value === limit ? 'active' : ''}">Топ-${value}</button>`).join('')}
                 </div>
+                <label class="leaders-caption" title="Текст после категории в шапке картинок. Пусто — без подписи.">
+                    Подпись на картинках
+                    <input type="text" id="leadersCaption" maxlength="40" autocomplete="off"
+                        value="${escapeHtml(catalogState.leadersCaption ?? '')}"
+                        placeholder="пусто — без подписи">
+                    <small id="leadersCaptionSaved" hidden>сохранено</small>
+                </label>
                 <a class="btn-primary leaders-all" href="${leaderImageUrl('all', 10)}" download>
                     <i data-lucide="image-down"></i> Картинка: Goals · Assists · Points</a>
             </div>
@@ -3092,6 +3199,8 @@ async function loadPlayers() {
         catalogState.playersStats = data.stats;
         catalogState.playersAwards = data.awards || [];
         catalogState.leaders = data.leaders || null;
+        catalogState.leadersCaption = data.leaders_caption ?? '';
+        catalogState.leadersCaptionDefault = data.leaders_caption_default || '';
         catalogState.discipline = {
             rows: data.discipline || [],
             limit: data.yellow_limit || 3,
@@ -3555,6 +3664,29 @@ function bindEvents() {
         if (legs) setLegs(Number(legs.value));
     });
     byId('runScheduleBtn').addEventListener('click', () => runSchedule().catch(showPageError));
+    let captionTimer = null;
+    let captionPending = null;
+    byId('leadersBoard').addEventListener('input', (event) => {
+        if (event.target.id !== 'leadersCaption') return;
+        window.clearTimeout(captionTimer);
+        captionPending = event.target.value;
+        byId('leadersCaptionSaved').hidden = true;
+        captionTimer = window.setTimeout(() => {
+            const value = captionPending;
+            captionPending = null;
+            saveLeadersCaption(value).catch(showPageError);
+        }, 600);
+    });
+    // Скачали картинку сразу после правки подписи — сначала сохраняем подпись.
+    byId('leadersBoard').addEventListener('click', (event) => {
+        const link = event.target.closest('a[download]');
+        if (!link || captionPending === null) return;
+        event.preventDefault();
+        window.clearTimeout(captionTimer);
+        const value = captionPending;
+        captionPending = null;
+        saveLeadersCaption(value).then(() => { window.location.href = link.href; }).catch(showPageError);
+    }, true);
     byId('leadersBoard').addEventListener('click', (event) => {
         const button = event.target.closest('[data-leaders-limit]');
         if (!button) return;
@@ -3991,6 +4123,17 @@ function bindEvents() {
         document.querySelectorAll('.team-actions-menu[open]').forEach((menu) => {
             menu.removeAttribute('open');
         });
+    });
+    byId('openTransfersBtn')?.addEventListener('click', () => openTransfers().catch(showPageError));
+    byId('transfersSearch')?.addEventListener('input', renderTransfers);
+    byId('transfersTableBody')?.addEventListener('click', (event) => {
+        const restore = event.target.closest('[data-restore-member]');
+        if (restore) {
+            const select = restore.closest('tr').querySelector('select');
+            restoreMember(restore.dataset.restoreMember, select).catch(showPageError);
+        }
+        const purge = event.target.closest('[data-purge-member]');
+        if (purge) purgeMember(purge.dataset.purgeMember).catch(showPageError);
     });
     byId('teamMembersTableBody').addEventListener('click', (event) => {
         const editButton = event.target.closest('[data-edit-member]');

@@ -781,10 +781,12 @@ class TournamentTeamCatalog(db.Model):
     updated_at = db.Column(db.DateTime, default=get_local_datetime, onupdate=get_local_datetime)
 
     creator = db.relationship('User', foreign_keys=[created_by])
+    # Без delete-orphan: игрок, ушедший из команды, не удаляется, а попадает в «Трансферы».
     members = db.relationship(
         'TournamentTeamMember',
         back_populates='team',
-        cascade='all, delete-orphan',
+        foreign_keys='TournamentTeamMember.team_id',
+        cascade='all',
         lazy='select',
     )
 
@@ -797,7 +799,10 @@ class TournamentTeamMember(db.Model):
     __tablename__ = 'tournament_team_members'
 
     id = db.Column(db.Integer, primary_key=True)
-    team_id = db.Column(db.Integer, db.ForeignKey('tournament_team_catalog.id'), nullable=False, index=True)
+    # Пусто — игрок в «Трансферах»: ушёл из клуба, история голов и пасов осталась в протоколах.
+    team_id = db.Column(db.Integer, db.ForeignKey('tournament_team_catalog.id'), nullable=True, index=True)
+    previous_team_id = db.Column(db.Integer, db.ForeignKey('tournament_team_catalog.id'), nullable=True)
+    left_team_at = db.Column(db.DateTime, nullable=True)
     photo_path = db.Column(db.String(300), nullable=True)
     last_name = db.Column(db.String(100), nullable=False)
     first_name = db.Column(db.String(100), nullable=False)
@@ -813,7 +818,8 @@ class TournamentTeamMember(db.Model):
     created_at = db.Column(db.DateTime, default=get_local_datetime)
     updated_at = db.Column(db.DateTime, default=get_local_datetime, onupdate=get_local_datetime)
 
-    team = db.relationship('TournamentTeamCatalog', back_populates='members')
+    team = db.relationship('TournamentTeamCatalog', back_populates='members', foreign_keys=[team_id])
+    previous_team = db.relationship('TournamentTeamCatalog', foreign_keys=[previous_team_id])
 
     @property
     def full_name(self):

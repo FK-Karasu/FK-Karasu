@@ -84,9 +84,12 @@ def _header(canvas, fonts, eyebrow, title, top=40):
     font = fonts.get('display', 34, 800)
     left, right = eyebrow
     draw.text((x, top), left, font=font, fill=WHITE)
-    x2 = x + draw.textlength(left, font=font) + 18
-    draw.rectangle((x2, top + 6, x2 + 4, top + 38), fill=(170, 200, 255))
-    draw.text((x2 + 22, top), right, font=font, fill=WHITE)
+    if right:
+        # Вторая часть (месяц или своя подпись) — через черту; пустая — только категория.
+        x2 = x + draw.textlength(left, font=font) + 18
+        draw.rectangle((x2, top + 6, x2 + 4, top + 38), fill=(170, 200, 255))
+        right_font = fonts.fit(draw, right, WIDTH - (x2 + 22) - 50, 34, 800)
+        draw.text((x2 + 22, top + (34 - right_font.size) / 2), right, font=right_font, fill=WHITE)
 
     title_font = fonts.fit(draw, title, WIDTH - 220, 58, 900)
     width = draw.textlength(title, font=title_font)

@@ -1753,6 +1753,10 @@ def ensure_tournament_tables():
             pending.append(('tournament_team_members', 'position', 'VARCHAR(50)'))
         if 'nationality' not in member_columns:
             pending.append(('tournament_team_members', 'nationality', 'VARCHAR(30)'))
+        if 'previous_team_id' not in member_columns:
+            pending.append(('tournament_team_members', 'previous_team_id', 'INTEGER'))
+        if 'left_team_at' not in member_columns:
+            pending.append(('tournament_team_members', 'left_team_at', 'TIMESTAMP'))
         if 'group_id' not in entry_columns:
             pending.append(('tournament_entries', 'group_id', 'INTEGER'))
         if 'group_slot' not in entry_columns:
@@ -1788,6 +1792,18 @@ def ensure_tournament_tables():
                 print(f"✓ Добавлена колонка {table_name}.{column_name}")
             except Exception as column_error:
                 print(f"‼ Не удалось добавить {table_name}.{column_name}: {column_error}")
+
+        # «Трансферы»: у ушедшего из клуба игрока team_id пустой — снимаем NOT NULL (один раз).
+        team_id_column = next((c for c in inspector.get_columns('tournament_team_members')
+                               if c['name'] == 'team_id'), None)
+        if team_id_column and not team_id_column.get('nullable', True) and db.engine.dialect.name == 'postgresql':
+            try:
+                with db.engine.begin() as conn:
+                    conn.execute(db.text(
+                        "ALTER TABLE tournament_team_members ALTER COLUMN team_id DROP NOT NULL"))
+                print("✓ tournament_team_members.team_id теперь может быть пустым (трансферы)")
+            except Exception as column_error:
+                print(f"‼ Не удалось снять NOT NULL с team_id: {column_error}")
 
         # Раньше поля «пен.» сохранялись при любом счёте, и в афише появлялись
         # скобки вида «0 : 5 (0:3)». Чистим один раз: серия бывает только при ничьей.
@@ -5478,7 +5494,39 @@ def serialize_tournament_team_member(member):
         'position': member.position,
         'nationality': member.nationality,
         'created_at': member.created_at.isoformat() if member.created_at else None,
+        'previous_team_id': member.previous_team_id,
+        'left_team_at': member.left_team_at.isoformat() if member.left_team_at else None,
     }
+
+
+def member_has_history(member_id):
+    """Есть ли игрок в протоколах или наградах — такого удалять нельзя, только в трансферы."""
+    return bool(
+        TournamentMatchAppearance.query.filter_by(member_id=member_id).first()
+        or TournamentMatchEvent.query.filter(or_(
+            TournamentMatchEvent.member_id == member_id,
+            TournamentMatchEvent.assist_member_id == member_id)).first()
+        or TournamentAward.query.filter_by(member_id=member_id).first()
+    )
+
+
+def release_member_to_transfers(member, remember_team=True):
+    """Убрать игрока из клуба в «Трансферы». Голы, пасы, карточки и награды остаются
+    в протоколах за той командой, за которую он тогда играл."""
+    # Выбор «кто в заявке» относился к старому клубу — в новом клубе состав соберут заново.
+    TournamentEntryPlayer.query.filter_by(member_id=member.id).delete(synchronize_session=False)
+    member.previous_team_id = member.team_id if remember_team else None
+    member.team_id = None
+    member.left_team_at = get_local_datetime()
+
+
+def delete_member_completely(member):
+    TournamentEntryPlayer.query.filter_by(member_id=member.id).delete(synchronize_session=False)
+    TournamentEntryPlayer.query.filter_by(replaces_member_id=member.id).update(
+        {'replaces_member_id': None}, synchronize_session=False)
+    photo_path = member.photo_path
+    db.session.delete(member)
+    return photo_path
 
 
 def serialize_tournament_stadium(stadium):
@@ -5730,6 +5778,14 @@ def tournament_team_catalog_detail_api(team_id):
                             + '. Сначала уберите её из турниров.'}), 409
         TournamentTeamShareLink.query.filter_by(team_id=team.id).delete(synchronize_session=False)
         trainer_photo = team.trainer_photo_path
+        # Игроки с историей в других турнирах не пропадают — уходят в «Трансферы».
+        keep = [member for member in team.members if member_has_history(member.id)]
+        for member in keep:
+            release_member_to_transfers(member, remember_team=False)
+        TournamentTeamMember.query.filter_by(previous_team_id=team.id).update(
+            {'previous_team_id': None}, synchronize_session=False)
+        db.session.flush()
+        db.session.expire(team, ['members'])
         member_photos = [member.photo_path for member in team.members if member.photo_path]
         db.session.delete(team)
         db.session.commit()
@@ -5818,19 +5874,17 @@ def tournament_team_member_detail_api(member_id):
     if not member:
         return jsonify({'success': False, 'message': 'Участник не найден'}), 404
     if request.method == 'DELETE':
-        in_protocols = (
-            TournamentMatchAppearance.query.filter_by(member_id=member.id).first()
-            or TournamentMatchEvent.query.filter(or_(
-                TournamentMatchEvent.member_id == member.id,
-                TournamentMatchEvent.assist_member_id == member.id)).first()
-        )
-        if in_protocols:
+        if member.team_id is not None:
+            # Из состава — не удаляем, а переводим в «Трансферы».
+            release_member_to_transfers(member)
+            db.session.commit()
+            return jsonify({'success': True, 'transferred': True})
+        # Из «Трансферов» насовсем — только если игрок ни разу не выходил на поле.
+        if member_has_history(member.id):
             return jsonify({'success': False, 'message':
-                            'Игрок есть в протоколах матчей — удалить его нельзя.'}), 409
-        TournamentAward.query.filter_by(member_id=member.id).delete(synchronize_session=False)
-        TournamentEntryPlayer.query.filter_by(member_id=member.id).delete(synchronize_session=False)
-        photo_path = member.photo_path
-        db.session.delete(member)
+                            'У игрока есть матчи, голы или награды — удалить его нельзя, '
+                            'иначе пропадёт статистика. Он может оставаться в «Трансферах».'}), 409
+        photo_path = delete_member_completely(member)
         db.session.commit()
         delete_tournament_catalog_media(photo_path)
         return jsonify({'success': True})
@@ -5853,6 +5907,81 @@ def tournament_team_member_detail_api(member_id):
             return jsonify({'success': False, 'message': str(exc)}), 400
     db.session.commit()
     return jsonify({'success': True, 'member': serialize_tournament_team_member(member)})
+
+
+# ===== ТРАНСФЕРЫ: игроки без клуба =====
+
+@app.route('/api/tournament-transfers')
+@login_required
+def tournament_transfers_api():
+    """Игроки, ушедшие из клубов: откуда ушли и что успели — голы, пасы, матчи за всё время."""
+    ensure_tournament_tables()
+    if not has_tournament_permission('view'):
+        return jsonify({'success': False, 'message': 'Нет доступа'}), 403
+    members = TournamentTeamMember.query.filter(TournamentTeamMember.team_id.is_(None)).all()
+    ids = [m.id for m in members] or [0]
+    goals = dict(db.session.query(TournamentMatchEvent.member_id, func.count(TournamentMatchEvent.id)).filter(
+        TournamentMatchEvent.member_id.in_(ids),
+        TournamentMatchEvent.kind == TournamentMatchEvent.KIND_GOAL,
+        TournamentMatchEvent.is_own_goal.is_(False)).group_by(TournamentMatchEvent.member_id).all())
+    assists = dict(db.session.query(TournamentMatchEvent.assist_member_id, func.count(TournamentMatchEvent.id)).filter(
+        TournamentMatchEvent.assist_member_id.in_(ids)).group_by(TournamentMatchEvent.assist_member_id).all())
+    # Матчи — где игрок в составе или отметился голом/пасом/карточкой (составы заполняют не всегда).
+    played = {}
+    for member_id, match_id in db.session.query(
+            TournamentMatchAppearance.member_id, TournamentMatchAppearance.match_id).filter(
+            TournamentMatchAppearance.member_id.in_(ids)).all():
+        played.setdefault(member_id, set()).add(match_id)
+    for member_id, assist_id, match_id in db.session.query(
+            TournamentMatchEvent.member_id, TournamentMatchEvent.assist_member_id,
+            TournamentMatchEvent.match_id).filter(or_(
+                TournamentMatchEvent.member_id.in_(ids),
+                TournamentMatchEvent.assist_member_id.in_(ids))).all():
+        for who in (member_id, assist_id):
+            if who in played or who in ids:
+                played.setdefault(who, set()).add(match_id)
+    matches = {member_id: len(match_ids) for member_id, match_ids in played.items()}
+    members.sort(key=lambda m: (m.left_team_at or datetime.min), reverse=True)
+    rows = []
+    for member in members:
+        row = serialize_tournament_team_member(member)
+        team = member.previous_team
+        row.update({
+            'previous_team_name': team.name if team else None,
+            'previous_team_logo_url': get_tournament_team_logo_url(team) if team else None,
+            'goals': goals.get(member.id, 0),
+            'assists': assists.get(member.id, 0),
+            'matches': matches.get(member.id, 0),
+            'has_history': member_has_history(member.id),
+        })
+        rows.append(row)
+    return jsonify({'success': True, 'members': rows})
+
+
+@app.route('/api/tournament-team-members/<int:member_id>/restore', methods=['POST'])
+@login_required
+def tournament_member_restore_api(member_id):
+    """Вернуть игрока из «Трансферов» в любой клуб."""
+    ensure_tournament_tables()
+    if not has_tournament_permission('edit'):
+        return jsonify({'success': False, 'message': 'Нет доступа'}), 403
+    member = db.session.get(TournamentTeamMember, member_id)
+    if not member:
+        return jsonify({'success': False, 'message': 'Игрок не найден'}), 404
+    if member.team_id is not None:
+        return jsonify({'success': False, 'message': 'Игрок уже в клубе'}), 409
+    try:
+        team_id = int((request.get_json(silent=True) or {}).get('team_id') or 0)
+    except (TypeError, ValueError):
+        team_id = 0
+    team = db.session.get(TournamentTeamCatalog, team_id) if team_id else None
+    if not team:
+        return jsonify({'success': False, 'message': 'Выберите клуб'}), 400
+    member.team_id = team.id
+    member.previous_team_id = None
+    member.left_team_at = None
+    db.session.commit()
+    return jsonify({'success': True, 'team_name': team.name})
 
 
 # ===== УЧАСТНИКИ ТУРНИРА (ЗАЯВКИ) =====
@@ -6395,6 +6524,18 @@ def member_played_for(tournament_id, member_id):
         or_(TournamentMatchEvent.member_id == member_id,
             TournamentMatchEvent.assist_member_id == member_id)).first()
     return event.entry_id if event else None
+
+
+def member_team_in_tournament(tournament_id, member):
+    """Клуб, за который игрок играл в этом турнире. После перехода в другой клуб
+    награды и картинки турнира показывают прежнюю команду, а не новую."""
+    if not member:
+        return None
+    entry_id = member_played_for(tournament_id, member.id)
+    entry = db.session.get(TournamentEntry, entry_id) if entry_id else None
+    if entry and entry.team:
+        return entry.team
+    return member.team or member.previous_team
 
 
 STAGE_SEQUENCE = {'group': 0, 'placement': 1, 'playoff': 1}
@@ -8381,11 +8522,23 @@ def tournament_match_protocol_api(match_id):
     data = request.get_json() or {}
     sides = {'home': match.home_entry_id, 'away': match.away_entry_id}
 
-    # Игрок может попасть в протокол только из состава своей команды.
+    # Игрок может попасть в протокол только из состава своей команды. Кто уже записан
+    # в этом матче, остаётся допустимым и после ухода из клуба (трансфер) — иначе
+    # старый протокол нельзя было бы пересохранить.
     allowed = {}
     for side, entry_id in sides.items():
         entry = db.session.get(TournamentEntry, entry_id)
         allowed[side] = {m.id for m in entry_squad(entry)} if entry and entry.team else set()
+        allowed[side] |= {row.member_id for row in TournamentMatchAppearance.query.filter_by(
+            match_id=match.id, entry_id=entry_id).all()}
+        for event in TournamentMatchEvent.query.filter_by(match_id=match.id).all():
+            if event.entry_id == entry_id and event.member_id and not event.is_own_goal:
+                allowed[side].add(event.member_id)
+            if event.entry_id == entry_id and event.assist_member_id:
+                allowed[side].add(event.assist_member_id)
+            if event.entry_id != entry_id and event.is_own_goal and event.member_id:
+                # Автогол записан на соперника, а автор — игрок этой стороны.
+                allowed[side].add(event.member_id)
 
     def parse_minute(value):
         if value in (None, ''):
@@ -8553,6 +8706,7 @@ def collect_player_stats(tournament, age_group):
             'photo_url': get_tournament_media_url(member.photo_path),
             'team_name': team.name if team else '—',
             'team_logo_url': get_tournament_media_url(team.logo_path) if team else None,
+            'team_id': team.id if team else None,
         }
 
     played = {mid for mid, m in match_by_id.items() if m.is_played}
@@ -8702,7 +8856,7 @@ def serialize_awards(tournament, age_group, stats):
         award = stored.get(code)
         winner = None
         if award and award.member:
-            team = award.member.team
+            team = member_team_in_tournament(tournament.id, award.member)
             winner = {
                 'member_id': award.member.id,
                 'name': award.member.full_name,
@@ -8755,6 +8909,8 @@ def tournament_players_api(tournament_id):
         'discipline_players': discipline_candidates(tournament, age_group),
         'ban_games': tournament_rules(tournament)['ban_games'],
         'leaders': {kind: leader_rows(stats, kind, 10) for kind in LEADER_KINDS},
+        'leaders_caption': leaders_caption(tournament, age_group) if age_group else '',
+        'leaders_caption_default': leaders_caption_default(tournament),
         'awards': serialize_awards(tournament, age_group, stats),
     })
 
@@ -8873,6 +9029,59 @@ MONTHS_NOMINATIVE = ['ЯНВАРЬ', 'ФЕВРАЛЬ', 'МАРТ', 'АПРЕЛЬ
                      'АВГУСТ', 'СЕНТЯБРЬ', 'ОКТЯБРЬ', 'НОЯБРЬ', 'ДЕКАБРЬ']
 
 
+def leaders_caption_default(tournament):
+    start = tournament.start_date or get_local_date()
+    return f'{MONTHS_NOMINATIVE[start.month - 1]}-{start.year}'
+
+
+def load_leaders_caption(tournament, age_group):
+    """Подпись в шапке картинок лидеров («ДЕКАБРЬ-2026» или своя). None — не меняли."""
+    try:
+        data = json.loads(tournament.formats or '{}')
+    except Exception:
+        data = {}
+    captions = data.get('_leader_captions') if isinstance(data, dict) else None
+    if isinstance(captions, dict) and isinstance(captions.get(age_group), str):
+        return captions[age_group]
+    return None
+
+
+def leaders_caption(tournament, age_group):
+    saved = load_leaders_caption(tournament, age_group)
+    return leaders_caption_default(tournament) if saved is None else saved
+
+
+@app.route('/api/tournaments/<int:tournament_id>/leaders-caption', methods=['PUT'])
+@login_required
+def tournament_leaders_caption_api(tournament_id):
+    """Свой текст вместо месяца в шапке «ТОП-5» и «Лучшие игроки»; пусто — без подписи."""
+    ensure_tournament_tables()
+    if not has_tournament_permission('edit'):
+        return jsonify({'success': False, 'message': 'Нет доступа'}), 403
+    tournament = Tournament.query.filter_by(id=tournament_id).first_or_404()
+    body = request.get_json(silent=True) or {}
+    age_group = request_age_group(tournament, body.get('age_group'))
+    if not age_group:
+        return jsonify({'success': False, 'message': 'Выберите возрастную категорию турнира'}), 400
+    caption = ' '.join(str(body.get('caption') or '').split())[:40]
+    try:
+        data = json.loads(tournament.formats or '{}')
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    captions = data.get('_leader_captions') if isinstance(data.get('_leader_captions'), dict) else {}
+    if body.get('reset'):
+        captions.pop(age_group, None)
+    else:
+        captions[age_group] = caption
+    data['_leader_captions'] = captions
+    tournament.formats = json.dumps(data, ensure_ascii=False)
+    db.session.commit()
+    return jsonify({'success': True, 'caption': leaders_caption(tournament, age_group),
+                    'default': leaders_caption_default(tournament)})
+
+
 def leader_rows(stats, kind, limit):
     """Топ по голам, передачам или очкам (гол + пас). При равенстве — у кого больше голов,
     потом меньше матчей, потом по алфавиту."""
@@ -8931,7 +9140,9 @@ def tournament_leaders_image(tournament_id):
         member = members.get(row['member_id'])
         if member is None:
             member = members[row['member_id']] = db.session.get(TournamentTeamMember, row['member_id'])
-        team = member.team if member else None
+        # Логотип той команды, за которую игрок забивал в этом турнире (после трансфера — прежней).
+        team = db.session.get(TournamentTeamCatalog, row['team_id']) if row.get('team_id') else (
+            member.team if member else None)
         if team and team.id not in teams:
             teams[team.id] = cover_local_image(team.logo_path)
         return {
@@ -8943,8 +9154,8 @@ def tournament_leaders_image(tournament_id):
             'logo': teams.get(team.id) if team else None,
         }
 
-    start = tournament.start_date or get_local_date()
-    eyebrow = (age_group.upper(), f'{MONTHS_NOMINATIVE[start.month - 1]}-{start.year}')
+    caption = request.args['caption'] if 'caption' in request.args else leaders_caption(tournament, age_group)
+    eyebrow = (age_group.upper(), ' '.join(caption.split())[:40].upper())
     fonts = leader_cards.Fonts(
         os.path.join(basedir, 'frontend', 'static', 'vendor', 'onest-ttf', 'Unbounded.ttf'),
         COVER_FONT_PATH,
@@ -9335,7 +9546,7 @@ def tournament_award_cover(tournament_id, code):
     stats = collect_player_stats(tournament, age_group)
     value_line = ''
     if award.member:
-        team = award.member.team
+        team = member_team_in_tournament(tournament.id, award.member)
         winner = {
             'name': award.member.full_name,
             'team_name': team.name if team else '',
@@ -9743,7 +9954,8 @@ def render_award(canvas, params, margin):
     draw.ellipse((center - face // 2 - ring, top - ring, center + face // 2 + ring, top + face + ring),
                  fill=params['accent'])
     member = award.member
-    team = member.team if member else (award.entry.team if award.entry else None)
+    team = (member_team_in_tournament(award.tournament_id, member) if member
+            else (award.entry.team if award.entry else None))
     photo = cover_local_image(member.photo_path) if member else None
     if photo is None and not member:
         photo = cover_local_image(team.logo_path if team else None)
@@ -11143,21 +11355,9 @@ def team_share_form_member_detail(token, member_id):
         return jsonify({'success': False, 'message': 'Участник не найден'}), 404
 
     if request.method == 'DELETE':
-        in_protocols = (
-            TournamentMatchAppearance.query.filter_by(member_id=member.id).first()
-            or TournamentMatchEvent.query.filter(or_(
-                TournamentMatchEvent.member_id == member.id,
-                TournamentMatchEvent.assist_member_id == member.id)).first()
-        )
-        if in_protocols:
-            return jsonify({'success': False, 'message':
-                            'Игрок есть в протоколах матчей — удалить его нельзя.'}), 409
-        TournamentAward.query.filter_by(member_id=member.id).delete(synchronize_session=False)
-        TournamentEntryPlayer.query.filter_by(member_id=member.id).delete(synchronize_session=False)
-        photo_path = member.photo_path
-        db.session.delete(member)
+        # Тренер убирает игрока из своей команды — игрок уходит в «Трансферы» организатора.
+        release_member_to_transfers(member)
         db.session.commit()
-        delete_tournament_catalog_media(photo_path)
         return jsonify({'success': True})
 
     try:

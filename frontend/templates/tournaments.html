@@ -9,6 +9,41 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='vendor/onest/onest.css') }}">
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=2026111001">
+    <style>
+        /* Трансферы и подпись на картинках лидеров */
+        .transfers-open-btn { position: relative; display: inline-flex; align-items: center; gap: 6px; }
+        .transfers-count {
+            min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
+            background: #ff8a00; color: #fff; font-size: 12px; font-weight: 800;
+            display: inline-grid; place-items: center;
+        }
+        .transfers-count[hidden] { display: none; }
+        .transfers-hint { margin: 0 0 14px; color: #6b7280; font-size: 14px; line-height: 1.5; }
+        .transfers-search { margin-bottom: 14px; max-width: 420px; }
+        .transfers-team { display: inline-flex; align-items: center; gap: 8px; }
+        .transfers-team img { width: 24px; height: 24px; object-fit: contain; border-radius: 50%; background: #fff; }
+        .transfers-stats { font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .transfers-stats b { font-weight: 800; }
+        .transfers-restore { display: flex; gap: 6px; align-items: center; }
+        .transfers-restore select {
+            min-width: 150px; height: 36px; padding: 0 8px; border: 1px solid #e5e1dc;
+            border-radius: 10px; background: #fff; font: inherit; font-size: 14px;
+        }
+        .transfers-restore button { height: 36px; white-space: nowrap; }
+        .leaders-caption { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: #6b7280; }
+        .leaders-caption input {
+            width: 190px; height: 34px; padding: 0 10px; border: 1px solid #e5e1dc; border-radius: 10px;
+            font: inherit; font-size: 14px; color: #1d2026; text-transform: uppercase;
+        }
+        .leaders-caption input::placeholder { text-transform: none; }
+        .leaders-caption small { color: #16a34a; font-weight: 600; }
+        @media (max-width: 700px) {
+            .transfers-restore { flex-wrap: wrap; }
+            .transfers-restore select { flex: 1; min-width: 0; }
+            .leaders-caption { width: 100%; flex-wrap: wrap; }
+            .leaders-caption input { flex: 1; width: auto; }
+        }
+    </style>
 </head>
 <body>
     {% include '_sidebar.html' %}
@@ -75,6 +110,12 @@
                     </div>
                     <div class="tournament-catalog-toolbar-actions">
                         <span class="tournament-catalog-count" id="teamCount">0</span>
+                        <button class="btn-secondary transfers-open-btn" id="openTransfersBtn" type="button"
+                            title="Игроки, ушедшие из клубов: голы и пасы сохранены, можно вернуть в любой клуб">
+                            <i data-lucide="repeat-2"></i>
+                            Трансферы
+                            <span class="transfers-count" id="transfersCount" hidden></span>
+                        </button>
                         <button class="btn-primary" id="openTeamModalBtn" type="button">
                             <i data-lucide="plus"></i>
                             Добавить команду
@@ -655,6 +696,46 @@
         </div>
     </div>
 
+    <div class="modal tournament-catalog-modal" id="transfersModal" hidden>
+        <div class="modal-content tournament-team-details-content">
+            <header class="tournament-catalog-modal-header">
+                <div class="team-details-heading">
+                    <span class="team-details-logo"><i data-lucide="repeat-2"></i></span>
+                    <div>
+                        <span class="tournament-catalog-eyebrow">Игроки без клуба</span>
+                        <h2>Трансферы</h2>
+                    </div>
+                </div>
+                <button class="icon-button" type="button" data-close-modal="transfersModal" aria-label="Закрыть">
+                    <i data-lucide="x"></i>
+                </button>
+            </header>
+            <div class="team-details-body">
+                <p class="transfers-hint">Сюда попадают игроки, которых убрали из команды. Их голы, пасы, карточки
+                    и награды остаются в протоколах за прежним клубом. Игрока можно вернуть в любой клуб.</p>
+                <label class="catalog-search transfers-search">
+                    <i data-lucide="search"></i>
+                    <input type="search" id="transfersSearch" placeholder="Поиск по фамилии или клубу" aria-label="Поиск игрока">
+                </label>
+                <div class="team-members-table-wrap">
+                    <table class="team-members-table transfers-table">
+                        <thead>
+                            <tr>
+                                <th>Игрок</th>
+                                <th>Был в клубе</th>
+                                <th>Ушёл</th>
+                                <th>Матчи · голы · пасы</th>
+                                <th>Вернуть в клуб</th>
+                                <th></th>
+                            </tr>
+                        </thead>
+                        <tbody id="transfersTableBody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <div class="modal tournament-catalog-modal" id="teamDetailsModal" hidden>
         <div class="modal-content tournament-team-details-content">
             <header class="tournament-catalog-modal-header">
@@ -994,7 +1075,7 @@
     <script src="{{ url_for('static', filename='js/sidebar.js') }}?v=2026080801"></script>
     <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
     <script src="{{ url_for('static', filename='js/photo_cropper.js') }}?v=2026102301"></script>
-    <script src="{{ url_for('static', filename='js/tournaments.js') }}?v=2026111801"></script>
+    <script src="{{ url_for('static', filename='js/tournaments.js') }}?v=2026120301"></script>
     <script src="{{ url_for('static', filename='js/tournament_board.js') }}?v=2026110201"></script>
     <script src="{{ url_for('static', filename='js/tournament_tour.js') }}?v=2026110201"></script>
 </body>
