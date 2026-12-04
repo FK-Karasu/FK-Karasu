@@ -49,6 +49,24 @@
         .live-dot.on::before { background: var(--red); animation: blink 1.4s infinite; }
         @keyframes blink { 50% { opacity: .25; } }
 
+        /* Табло 1…N: параллельные матчи, у каждого своя ссылка для OBS */
+        .screens { display: flex; gap: 8px; margin-bottom: 16px; overflow-x: auto; padding-bottom: 2px; }
+        .screen-tab {
+            flex: none; display: grid; gap: 2px; min-width: 150px; max-width: 240px; padding: 9px 14px;
+            border: 2px solid var(--line); border-radius: 14px; background: #fff; color: var(--ink);
+            text-align: left; text-decoration: none; cursor: pointer;
+        }
+        .screen-tab b { display: flex; align-items: center; gap: 6px; font-size: 14px; }
+        .screen-tab small { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .screen-tab.active { border-color: var(--accent); background: #fff4e6; }
+        .screen-tab .dot { width: 8px; height: 8px; border-radius: 50%; background: #c4c8cf; }
+        .screen-tab .dot.on { background: var(--red); }
+        .screen-add {
+            flex: none; display: grid; place-items: center; min-width: 110px; padding: 0 14px;
+            border: 2px dashed var(--accent); border-radius: 14px; background: #fff8ef; color: var(--accent-ink);
+            font-weight: 750; cursor: pointer; text-decoration: none;
+        }
+        .screen-remove { flex: none; align-self: center; }
         .grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; align-items: start; }
         @media (max-width: 880px) {
             .grid { grid-template-columns: 1fr; }
@@ -247,6 +265,8 @@
         <span class="live-dot" id="liveDot">Табло скрыто</span>
     </header>
 
+    <nav class="screens" id="screens" aria-label="Табло"></nav>
+
     <div class="grid">
         <div class="col">
             <section class="card">
@@ -334,6 +354,9 @@
 <script>
 (() => {
     const TID = {{ tournament.id }};
+    // Номер табло — в адресе страницы (?screen=2), чтобы обновление страницы его не сбрасывало.
+    const SCREEN = Math.max(1, parseInt(new URLSearchParams(location.search).get('screen') || '1', 10) || 1);
+    const LIVE_API = `/api/tournaments/${TID}/live?screen=${SCREEN}`;
     const $ = (id) => document.getElementById(id);
     const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -374,7 +397,7 @@
 
     async function load() {
         const started = Date.now();
-        const payload = await api(`/api/tournaments/${TID}/live`);
+        const payload = await api(LIVE_API);
         payload._started = started;
         apply(payload);
     }
@@ -384,7 +407,7 @@
         busy = true;
         try {
             const started = Date.now();
-            const payload = await api(`/api/tournaments/${TID}/live`, { method: 'POST', body });
+            const payload = await api(LIVE_API, { method: 'POST', body });
             payload._started = started;
             apply(payload);
             if (okText) toast(okText);
@@ -532,7 +555,34 @@
         }).join('');
     }
 
+    const SCENE_TITLES = { score: 'счёт', intro: 'встреча команд', result: 'итог', hidden: 'скрыто' };
+
+    function screenUrl(n) {
+        const url = new URL(location.href);
+        if (n === 1) url.searchParams.delete('screen'); else url.searchParams.set('screen', n);
+        return url.pathname + url.search;
+    }
+
+    function renderScreens() {
+        const box = $('screens');
+        const list = data.screens || [];
+        const last = list[list.length - 1]?.screen || 1;
+        const html = list.map((sc) => {
+            const on = sc.match && sc.scene !== 'hidden';
+            return `<a class="screen-tab${sc.screen === SCREEN ? ' active' : ''}" href="${screenUrl(sc.screen)}">
+                <b><span class="dot${on ? ' on' : ''}"></span>Табло ${sc.screen}${sc.running ? ' · идёт' : ''}</b>
+                <small>${esc(sc.match || 'матч не выбран')}${sc.match ? ' · ' + esc(SCENE_TITLES[sc.scene] || '') : ''}</small>
+            </a>`;
+        }).join('')
+            + (last < (data.max_screens || 8)
+                ? `<a class="screen-add" href="${screenUrl(last + 1)}" title="Ещё одно табло для параллельного матча">+ Табло</a>` : '')
+            + (SCREEN > 1 && SCREEN === last
+                ? `<button class="btn danger screen-remove" type="button" id="removeScreen">Убрать табло ${SCREEN}</button>` : '');
+        if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html; }
+    }
+
     function render() {
+        renderScreens();
         const st = data.state;
         $('obsUrl').value = data.overlay_url;
         const frame = $('previewFrame');
@@ -754,7 +804,22 @@
         if (rm) removeEvent(Number(rm.dataset.remove));
     });
 
-    load().catch((error) => toast(error.message, true));
+    document.addEventListener('click', async (e) => {
+        if (!e.target.closest('#removeScreen')) return;
+        if (!confirm(`Убрать табло ${SCREEN}? Его ссылка в OBS перестанет работать.`)) return;
+        try {
+            await api(LIVE_API, { method: 'POST', body: { remove_screen: true } });
+            location.href = screenUrl(SCREEN - 1);
+        } catch (error) {
+            toast(error.message, true);
+        }
+    });
+
+    load().catch((error) => {
+        // Табло из адреса нет (убрали на другом устройстве) — открываем первое.
+        if (SCREEN > 1 && /не найдено/.test(error.message)) location.replace(screenUrl(1));
+        else toast(error.message, true);
+    });
     // Счёт мог поменяться с другого телефона — подтягиваем раз в 5 секунд.
     setInterval(() => {
         if (document.hidden || busy || document.querySelector('.sheet-backdrop')) return;
@@ -762,6 +827,6 @@
     }, 5000);
 })();
 </script>
-<script src="{{ url_for('static', filename='js/live_tour.js') }}?v=2026111901"></script>
+<script src="{{ url_for('static', filename='js/live_tour.js') }}?v=2026120401"></script>
 </body>
 </html>

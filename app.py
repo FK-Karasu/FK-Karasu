@@ -9804,9 +9804,14 @@ def post_side_name(match, side):
 def post_stage_label(match):
     if match.label:
         return match.label
-    if match.group:
+    if match.group and category_has_several_groups(match.group.tournament_id, match.group.age_group):
         return f'Группа {match.group.name}'
+    # Чемпионат одной группой — «Группа A» под каждым счётом лишняя.
     return ''
+
+
+def category_has_several_groups(tournament_id, age_group):
+    return TournamentGroup.query.filter_by(tournament_id=tournament_id, age_group=age_group).limit(2).count() > 1
 
 
 def render_match(canvas, params, margin):
@@ -10801,15 +10806,36 @@ def now_ms():
     return int(time.time() * 1000)
 
 
-def load_live_state(tournament):
+# Несколько табло на турнир: матчи идут параллельно на разных полях, у каждого табло
+# своя постоянная ссылка, свой матч, время и сцена. Табло 1 хранится под «_live».
+LIVE_MAX_SCREENS = 8
+
+
+def live_screen_key(screen):
+    return '_live' if screen == 1 else f'_live{screen}'
+
+
+def live_formats(tournament):
     try:
         data = json.loads(tournament.formats or '{}')
     except Exception:
         data = {}
-    raw = data.get('_live') if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def live_screen_numbers(tournament):
+    """Какие табло заведены: первое есть всегда."""
+    data = live_formats(tournament)
+    return [1] + [n for n in range(2, LIVE_MAX_SCREENS + 1) if isinstance(data.get(live_screen_key(n)), dict)]
+
+
+def load_live_state(tournament, screen=1):
+    data = live_formats(tournament)
+    raw = data.get(live_screen_key(screen))
     raw = raw if isinstance(raw, dict) else {}
     clock = raw.get('clock') if isinstance(raw.get('clock'), dict) else {}
     return {
+        'screen': screen,
         'token': raw.get('token') or '',
         # Длинный ключ первой версии (/live/<id>?key=...), чтобы старая ссылка в OBS не сломалась.
         'legacy_token': raw.get('legacy_token') or '',
@@ -10835,8 +10861,21 @@ def save_live_state(tournament, state):
     if not isinstance(data, dict):
         data = {}
     state['version'] = int(state.get('version') or 0) + 1
-    data['_live'] = state
+    data[live_screen_key(int(state.get('screen') or 1))] = state
     tournament.formats = json.dumps(data, ensure_ascii=False)
+
+
+def find_live_screen(tournament, key):
+    """Табло турнира, которому принадлежит ключ ссылки (короткий код или старый длинный)."""
+    key = str(key or '')
+    if not key:
+        return None
+    for screen in live_screen_numbers(tournament):
+        state = load_live_state(tournament, screen)
+        if any(token and secrets.compare_digest(key, token)
+               for token in (state['token'], state['legacy_token'])):
+            return state
+    return None
 
 
 def live_clock_elapsed(clock, at_ms=None):
@@ -10967,10 +11006,8 @@ def live_tournament_or_404(tournament_id, key):
     tournament = db.session.get(Tournament, tournament_id)
     if not tournament:
         return None, None
-    state = load_live_state(tournament)
-    key = str(key or '')
-    if not any(token and secrets.compare_digest(key, token)
-               for token in (state['token'], state['legacy_token'])):
+    state = find_live_screen(tournament, key)
+    if not state:
         return None, None
     return tournament, state
 
@@ -10985,8 +11022,7 @@ def live_overlay_short(code):
         return LIVE_BAD_LINK, 404
     ensure_tournament_tables()
     for tournament in Tournament.query.filter(Tournament.formats.contains(code)).all():
-        state = load_live_state(tournament)
-        if state['token'] and secrets.compare_digest(code, state['token']):
+        if find_live_screen(tournament, code):
             return render_template('live_overlay.html', tournament=tournament, key=code)
     return LIVE_BAD_LINK, 404
 
@@ -11022,8 +11058,27 @@ def live_control_page(tournament_id):
 
 
 def live_control_payload(tournament, state):
+    screens = []
+    for screen in live_screen_numbers(tournament):
+        other = state if screen == state['screen'] else load_live_state(tournament, screen)
+        match = (TournamentMatch.query.filter_by(id=other['match_id'], tournament_id=tournament.id).first()
+                 if other['match_id'] else None)
+        label = ''
+        if match:
+            item = serialize_match(match)
+            label = f"{item['home']['team_name']} — {item['away']['team_name']}"
+        screens.append({
+            'screen': screen,
+            'url': url_for('live_overlay_short', code=other['token'], _external=True) if other['token'] else None,
+            'match': label,
+            'scene': other['scene'],
+            'running': other['clock']['running'],
+        })
     return {
         'success': True,
+        'screen': state['screen'],
+        'screens': screens,
+        'max_screens': LIVE_MAX_SCREENS,
         'overlay_url': url_for('live_overlay_short', code=state['token'], _external=True),
         'state': live_public_state(tournament, state),
         'matches': live_tournament_matches(tournament),
@@ -11039,7 +11094,25 @@ def live_control_api(tournament_id):
     tournament = db.session.get(Tournament, tournament_id)
     if not tournament:
         return jsonify({'success': False, 'message': 'Турнир не найден'}), 404
-    state = load_live_state(tournament)
+    try:
+        screen = int(request.args.get('screen') or 1)
+    except (TypeError, ValueError):
+        screen = 1
+    existing = live_screen_numbers(tournament)
+    if screen not in existing:
+        # Новое табло заводим только следующим по счёту и только открытием (GET).
+        if request.method != 'GET' or screen != max(existing) + 1 or screen > LIVE_MAX_SCREENS:
+            return jsonify({'success': False, 'message': 'Табло не найдено'}), 404
+    state = load_live_state(tournament, screen)
+
+    if request.method == 'POST' and (request.get_json(silent=True) or {}).get('remove_screen'):
+        if screen == 1 or screen != max(existing):
+            return jsonify({'success': False, 'message': 'Убрать можно только последнее табло'}), 400
+        data = live_formats(tournament)
+        data.pop(live_screen_key(screen), None)
+        tournament.formats = json.dumps(data, ensure_ascii=False)
+        db.session.commit()
+        return jsonify(live_control_payload(tournament, load_live_state(tournament, screen - 1)))
 
     if request.method == 'GET':
         if len(state['token']) != LIVE_CODE_LENGTH:
